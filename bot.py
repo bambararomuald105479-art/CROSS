@@ -25,9 +25,11 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-WAITING_LINK, WAITING_TEXT, WAITING_TIME = range(3)
+WAITING_LINK, WAITING_TEXT, WAITING_TIME, WAITING_REPEAT = range(4)
 CHANNELS_FILE = Path(__file__).parent / "channels.json"
 DRAFTS: dict[int, dict] = {}
+ACTIVE_JOBS: dict[int, dict] = {}
+NEXT_JOB_ID = 1
 
 
 def load_channels() -> list[str]:
@@ -105,7 +107,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "Gestion des canaux :\n"
         "• /addcanal <id_ou_lien> — enregistrer un canal\n"
         "• /canaux — voir la liste des canaux\n"
-        "• /delcanal <id_ou_lien> — supprimer un canal",
+        "• /delcanal <id_ou_lien> — supprimer un canal\n\n"
+        "Gestion des pubs programmées :\n"
+        "• /pubs — voir les pubs actives avec leur numéro\n"
+        "• /stop <numéro> — arrêter une pub programmée",
         parse_mode="Markdown",
     )
 
@@ -115,7 +120,6 @@ async def add_channel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.message.reply_text(
             "Utilisation : /addcanal <id_ou_lien>\n"
             "Exemples : /addcanal -1001234567890 ou /addcanal https://t.me/mon_canal",
-            parse_mode="Markdown",
         )
         return
     channel = normalize_channel(context.args[0])
@@ -192,7 +196,6 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.message.reply_text(
             "Envoie-moi le lien (URL) du bouton (ex. https://t.me/ton_canal).\n"
             "Tape /cancel pour annuler.",
-            parse_mode="Markdown",
         )
         return WAITING_LINK
 
@@ -245,14 +248,27 @@ async def publish_post(bot, chat_id_notify: int, post_data: dict) -> None:
     summary = f"Publication terminée ! Envoyé dans {len(sent_ok)}/{len(channels)} canal/canaux."
     if failed:
         summary += "\n\nÉchecs :\n" + "\n".join(f"• {f}" for f in failed)
-    await bot.send_message(
-        chat_id=chat_id_notify, text=summary, parse_mode="Markdown"
-    )
+    await bot.send_message(chat_id=chat_id_notify, text=summary)
 
 
 async def scheduled_publish_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    data = context.job.data
-    await publish_post(context.bot, data["chat_id"], data["post_data"])
+    job_id = context.job.data["job_id"]
+    job_info = ACTIVE_JOBS.get(job_id)
+    if not job_info:
+        context.job.schedule_removal()
+        return
+
+    await publish_post(context.bot, job_info["chat_id"], job_info["post_data"])
+
+    if job_info["remaining"] is not None:
+        job_info["remaining"] -= 1
+        if job_info["remaining"] <= 0:
+            context.job.schedule_removal()
+            ACTIVE_JOBS.pop(job_id, None)
+            await context.bot.send_message(
+                chat_id=job_info["chat_id"],
+                text=f"La pub #{job_id} est terminée (tous les jours programmés ont été effectués).",
+            )
 
 
 async def receive_time(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -282,23 +298,100 @@ async def receive_time(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
         )
         return WAITING_TIME
 
-    now = datetime.now()
-    run_at = datetime.combine(now.date(), target_time)
-    if run_at <= now:
-        run_at += timedelta(days=1)
-
-    context.job_queue.run_once(
-        scheduled_publish_job,
-        when=(run_at - now).total_seconds(),
-        data={"chat_id": chat_id, "post_data": post_data},
-    )
-    DRAFTS.pop(user_id, None)
+    post_data["target_time"] = target_time
+    context.user_data["finish_draft"] = post_data
     await update.message.reply_text(
-        f"Publication programmée pour **{run_at.strftime('%H:%M')} ({run_at.strftime('%d/%m/%Y')})** "
-        f"dans **{len(load_channels())}** canal/canaux.",
-        parse_mode="Markdown",
+        f"À {target_time.strftime('%H:%M')}, pendant combien de jours veux-tu publier ce contenu ?\n\n"
+        "• Envoie un nombre (ex. 1, 7, 30)\n"
+        "• Envoie infini pour publier tous les jours sans limite\n"
+        "• /cancel pour annuler"
+    )
+    return WAITING_REPEAT
+
+
+async def receive_repeat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    global NEXT_JOB_ID
+    user_id = update.effective_user.id
+    post_data = context.user_data.pop("finish_draft", None)
+    if not post_data or "target_time" not in post_data:
+        await update.message.reply_text(
+            "Session expirée. Renvoie ton image avec un texte."
+        )
+        return ConversationHandler.END
+
+    raw = update.message.text.strip().lower()
+    if raw in ("infini", "∞", "toujours"):
+        remaining = None
+        repeat_label = "à l'infini (tous les jours)"
+    else:
+        try:
+            remaining = int(raw)
+            if remaining < 1:
+                raise ValueError
+            repeat_label = f"{remaining} jour(s)"
+        except ValueError:
+            context.user_data["finish_draft"] = post_data
+            await update.message.reply_text(
+                "Réponse invalide. Envoie un nombre (ex. 1, 7, 30) ou infini."
+            )
+            return WAITING_REPEAT
+
+    target_time = post_data.pop("target_time")
+    chat_id = post_data["chat_id"]
+    job_id = NEXT_JOB_ID
+    NEXT_JOB_ID += 1
+
+    job = context.job_queue.run_daily(
+        scheduled_publish_job,
+        time=target_time,
+        data={"job_id": job_id},
+    )
+    ACTIVE_JOBS[job_id] = {
+        "job": job,
+        "chat_id": chat_id,
+        "post_data": post_data,
+        "time": target_time.strftime("%H:%M"),
+        "remaining": remaining,
+    }
+    DRAFTS.pop(user_id, None)
+
+    await update.message.reply_text(
+        f"Pub #{job_id} programmée à {target_time.strftime('%H:%M')} ({repeat_label}) "
+        f"dans {len(load_channels())} canal/canaux.\n\n"
+        f"Tape /stop {job_id} pour l'arrêter à tout moment, ou /pubs pour voir la liste."
     )
     return ConversationHandler.END
+
+
+async def list_pubs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not ACTIVE_JOBS:
+        await update.message.reply_text("Aucune pub programmée en cours.")
+        return
+    lines = []
+    for job_id, info in ACTIVE_JOBS.items():
+        rem = "infini" if info["remaining"] is None else f"{info['remaining']} jour(s) restant(s)"
+        lines.append(f"• #{job_id} — {info['time']} ({rem})")
+    await update.message.reply_text(
+        "Pubs programmées actives :\n" + "\n".join(lines) + "\n\nUtilise /stop <numéro> pour arrêter une pub."
+    )
+
+
+async def stop_pub(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text("Utilisation : /stop <numéro> (ex. /stop 1)")
+        return
+    raw_id = context.args[0].lstrip("#")
+    try:
+        job_id = int(raw_id)
+    except ValueError:
+        await update.message.reply_text("Numéro invalide. Exemple : /stop 1")
+        return
+    info = ACTIVE_JOBS.pop(job_id, None)
+    if not info:
+        await update.message.reply_text(f"Aucune pub active avec le numéro #{job_id}.")
+        return
+    info["job"].schedule_removal()
+    await update.message.reply_text(f"Pub #{job_id} arrêtée et supprimée.")
 
 
 async def receive_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -357,6 +450,9 @@ def main() -> None:
             WAITING_TIME: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, receive_time)
             ],
+            WAITING_REPEAT: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_repeat)
+            ],
         },
         fallbacks=[CommandHandler("cancel", cancel)],
         allow_reentry=True,
@@ -366,6 +462,8 @@ def main() -> None:
     app.add_handler(CommandHandler("addcanal", add_channel))
     app.add_handler(CommandHandler("canaux", list_channels))
     app.add_handler(CommandHandler("delcanal", del_channel))
+    app.add_handler(CommandHandler("pubs", list_pubs))
+    app.add_handler(CommandHandler("stop", stop_pub))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(conv_handler)
 
