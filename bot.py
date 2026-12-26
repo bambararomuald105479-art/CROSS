@@ -71,14 +71,21 @@ def is_valid_url(url: str) -> bool:
 
 
 def build_preview_keyboard(
-    buttons: list[dict], finished: bool = False
+    button_rows: list[list[dict]], finished: bool = False
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
-    for btn in buttons:
-        rows.append([InlineKeyboardButton(text=btn["text"], url=btn["url"])])
+    for idx, row in enumerate(button_rows):
+        ui_row = [
+            InlineKeyboardButton(text=btn["text"], url=btn["url"]) for btn in row
+        ]
+        if not finished and len(row) == 1:
+            ui_row.append(
+                InlineKeyboardButton(text="➕", callback_data=f"add_right:{idx}")
+            )
+        rows.append(ui_row)
     if not finished:
         rows.append(
-            [InlineKeyboardButton(text="➕ Ajouter un bouton", callback_data="add_btn")]
+            [InlineKeyboardButton(text="➕ Nouvelle ligne", callback_data="add_row")]
         )
         rows.append([InlineKeyboardButton(text="Finish", callback_data="finish")])
     return InlineKeyboardMarkup(rows)
@@ -90,7 +97,7 @@ async def send_preview(
     draft = DRAFTS.get(user_id)
     if not draft:
         return
-    keyboard = build_preview_keyboard(draft["buttons"], finished=False)
+    keyboard = build_preview_keyboard(draft["rows"], finished=False)
     await context.bot.send_photo(
         chat_id=update.effective_chat.id,
         photo=draft["photo_id"],
@@ -177,7 +184,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     DRAFTS[user_id] = {
         "photo_id": update.message.photo[-1].file_id,
         "caption": update.message.caption or "",
-        "buttons": [],
+        "rows": [],
     }
     await send_preview(update, context, user_id)
     return ConversationHandler.END
@@ -192,7 +199,11 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.message.reply_text("Envoie d'abord une image avec un texte.")
         return ConversationHandler.END
 
-    if query.data == "add_btn":
+    if query.data == "add_row" or query.data.startswith("add_right:"):
+        if query.data.startswith("add_right:"):
+            context.user_data["target_row"] = int(query.data.split(":", 1)[1])
+        else:
+            context.user_data["target_row"] = None
         await query.message.reply_text(
             "Envoie-moi le lien (URL) du bouton (ex. https://t.me/ton_canal).\n"
             "Tape /cancel pour annuler.",
@@ -200,12 +211,12 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return WAITING_LINK
 
     if query.data == "finish":
-        final_keyboard = build_preview_keyboard(draft["buttons"], finished=True)
+        final_keyboard = build_preview_keyboard(draft["rows"], finished=True)
         await query.message.edit_reply_markup(reply_markup=final_keyboard)
         context.user_data["finish_draft"] = {
             "photo_id": draft["photo_id"],
             "caption": draft["caption"],
-            "buttons": list(draft["buttons"]),
+            "rows": [list(r) for r in draft["rows"]],
             "chat_id": query.message.chat_id,
         }
         await query.message.reply_text(
@@ -230,7 +241,7 @@ async def publish_post(bot, chat_id_notify: int, post_data: dict) -> None:
         )
         return
 
-    final_keyboard = build_preview_keyboard(post_data["buttons"], finished=True)
+    final_keyboard = build_preview_keyboard(post_data["rows"], finished=True)
     sent_ok, failed = [], []
     for ch in channels:
         try:
@@ -417,7 +428,12 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
         )
         return ConversationHandler.END
 
-    draft["buttons"].append({"text": update.message.text.strip(), "url": url})
+    new_btn = {"text": update.message.text.strip(), "url": url}
+    target_row = context.user_data.pop("target_row", None)
+    if target_row is not None and 0 <= target_row < len(draft["rows"]):
+        draft["rows"][target_row].append(new_btn)
+    else:
+        draft["rows"].append([new_btn])
     await send_preview(update, context, user_id)
     return ConversationHandler.END
 
@@ -438,7 +454,7 @@ def main() -> None:
 
     conv_handler = ConversationHandler(
         entry_points=[
-            CallbackQueryHandler(button_callback, pattern="^(add_btn|finish)$")
+            CallbackQueryHandler(button_callback, pattern="^(add_row|add_right:\\d+|finish)$")
         ],
         states={
             WAITING_LINK: [
